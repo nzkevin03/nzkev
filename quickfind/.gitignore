@@ -1,0 +1,16 @@
+# runtime index / cache produced by QuickFind
+*.db
+*.db.building
+*.pkl.gz
+*.tmp
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
