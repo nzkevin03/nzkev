@@ -8,9 +8,12 @@ Features
     3. Query syntax: space separated terms are ANDed; ext:pdf  size:>10mb  path:xxx  folder:  file:
     4. Result actions: double click to open, right click for containing folder / copy path / recycle bin / properties, export CSV
     5. Maintenance: F5 rebuilds the index, the snapshot is reused so later launches are instant
+    6. Auto sync: every launch runs a short background pass that rescans only the folders whose
+       mtime changed, so files created after the last build show up without pressing anything
 
 Run:     python QuickFind.py
 Self-test: python QuickFind.py --selftest
+Headless: python QuickFind.py --sync   (incremental) / --build (full rebuild)
 """
 
 import csv
@@ -38,6 +41,8 @@ CFG_PATH = os.path.join(APP_DIR, "config.json")
 SHOW_LIMIT = 5000          # max rows rendered in the table (keeps Treeview responsive)
 MATCH_LIMIT = 120000       # max matches collected before sorting
 SCAN_BATCH = 4000          # rows per database batch
+SCHEMA_VERSION = "2"       # stored in meta; a mismatch forces a full rebuild
+SYNC_MIN_SECONDS = 1800    # skip the launch sync when the index was refreshed more recently
 
 FILE_ATTRIBUTE_HIDDEN = 0x2
 FILE_ATTRIBUTE_SYSTEM = 0x4
@@ -141,6 +146,61 @@ def recycle(path):
 
 
 # --------------------------------------------------------------------------- #
+# scanning helpers (shared by the full build and the incremental sync)
+# --------------------------------------------------------------------------- #
+def entry_row(entry, excludes_low):
+    """Index row for one scandir entry, or None when the entry is skipped"""
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    name = entry.name
+    path = entry.path
+    try:
+        isdir = entry.is_dir(follow_symlinks=False)
+    except OSError:
+        isdir = False
+    if isdir and excludes_low:
+        low = path.lower()
+        if any(x in low for x in excludes_low):
+            return None
+    ext = "" if isdir else os.path.splitext(name)[1].lower().lstrip(".")
+    hidden = 1 if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) else 0
+    return (path, name, name.lower(), ext, int(st.st_size), int(st.st_mtime),
+            1 if isdir else 0, hidden)
+
+
+def scan_folder(folder, excludes_low):
+    """Rows for the direct entries of one folder (no recursion)"""
+    rows = []
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                row = entry_row(entry, excludes_low)
+                if row is not None:
+                    rows.append(row)
+    except (PermissionError, FileNotFoundError, OSError):
+        pass
+    return rows
+
+
+def root_mtime_map(roots):
+    """mtime of each root folder, so a later sync can tell whether anything was added at the top"""
+    out = {}
+    for r in roots or []:
+        if not r:
+            continue
+        try:
+            out[os.path.normpath(r).lower()] = int(os.stat(r).st_mtime)
+        except OSError:
+            continue
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # index
 # --------------------------------------------------------------------------- #
 class FileIndex:
@@ -185,8 +245,8 @@ class FileIndex:
         excludes_low = [e.lower().rstrip("\\/") for e in (excludes or []) if e.strip()]
         buf = []
         total = 0
-        scanned = 0
         started = time.time()
+        last_report = 0
 
         def flush():
             nonlocal buf
@@ -202,46 +262,18 @@ class FileIndex:
             if cancel_event is not None and cancel_event.is_set():
                 break
             folder = stack.pop()
-            try:
-                with os.scandir(folder) as it:
-                    for entry in it:
-                        scanned += 1
-                        if scanned % 4000 == 0 and on_progress is not None:
-                            on_progress(total, folder, scanned)
-                            if cancel_event is not None and cancel_event.is_set():
-                                break
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        attrs = getattr(st, "st_file_attributes", 0)
-                        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
-                            continue
-                        name = entry.name
-                        path = entry.path
-                        try:
-                            isdir = entry.is_dir(follow_symlinks=False)
-                        except OSError:
-                            isdir = False
-                        if isdir:
-                            low = path.lower()
-                            if excludes_low and any(x in low for x in excludes_low):
-                                continue
-                        ext = "" if isdir else os.path.splitext(name)[1].lower().lstrip(".")
-                        hidden = 1 if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) else 0
-                        buf.append(
-                            (path, name, name.lower(), ext, int(st.st_size),
-                             int(st.st_mtime), 1 if isdir else 0, hidden)
-                        )
-                        total += 1
-                        if len(buf) >= SCAN_BATCH:
-                            flush()
-                            if on_batch is not None:
-                                on_batch(total)
-                        if isdir:
-                            stack.append(path)
-            except (PermissionError, FileNotFoundError, OSError):
-                continue
+            for row in scan_folder(folder, excludes_low):
+                buf.append(row)
+                total += 1
+                if row[6]:
+                    stack.append(row[0])
+                if len(buf) >= SCAN_BATCH:
+                    flush()
+                    if on_batch is not None:
+                        on_batch(total)
+            if on_progress is not None and total - last_report >= 4000:
+                last_report = total
+                on_progress(total, folder, total)
 
         flush()
         if cancel_event is not None and cancel_event.is_set():
@@ -257,6 +289,9 @@ class FileIndex:
             "built_at": str(int(time.time())),
             "count": str(total),
             "roots": json.dumps(list(roots), ensure_ascii=False),
+            "root_mtimes": json.dumps(root_mtime_map(roots)),
+            "excludes": json.dumps(excludes_low),
+            "schema": SCHEMA_VERSION,
             "scan_seconds": "%.1f" % (time.time() - started),
         }
         con.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
@@ -277,6 +312,239 @@ class FileIndex:
         except OSError:
             pass
         return total
+
+    # ---------------- incremental sync ----------------
+    def sync(self, roots, excludes=None, on_progress=None, cancel_event=None):
+        """Refresh an existing index in place, without rescanning everything.
+
+        A folder's mtime changes only when an entry inside it is added, removed or
+        renamed, so untouched folders can be copied straight out of the previous
+        index. Only folders that changed get a fresh scandir, which turns a 100 s
+        rebuild into a couple of seconds when little has happened.
+
+        Trade-off: a file whose content changed inside an untouched folder keeps its
+        indexed size/mtime until the next full rebuild (F5). Names are always right.
+
+        Returns (total, added, removed, elapsed) or None when a full rebuild is needed.
+        """
+        ensure_app_dir()
+        if not os.path.exists(self.db_path):
+            return None
+        roots = [r for r in (roots or []) if r]
+        if not roots:
+            return None
+        started = time.time()
+        excludes_low = sorted(e.lower().rstrip("\\/") for e in (excludes or []) if e.strip())
+
+        # ---- is this index still comparable? ----
+        try:
+            con = sqlite3.connect(self.db_path)
+            con.execute("PRAGMA query_only=ON")
+            meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
+        except sqlite3.Error:
+            return None
+        try:
+            old_roots = sorted(os.path.normpath(r).lower() for r in json.loads(meta.get("roots") or "[]"))
+            new_roots = sorted(os.path.normpath(r).lower() for r in roots)
+            old_excludes = sorted(json.loads(meta.get("excludes") or "[]"))
+        except (ValueError, TypeError):
+            con.close()
+            return None
+        old_count = int(meta.get("count") or 0)
+        if meta.get("schema") != SCHEMA_VERSION or not old_count \
+                or old_roots != new_roots or old_excludes != excludes_low:
+            con.close()
+            return None
+        con.close()   # keep no handle open: the database file gets replaced later on
+
+        # ---- probe: walk the known folder tree and compare mtimes ----
+        # A folder's mtime changes when an entry inside it is added, removed or renamed,
+        # so an unchanged tree of folder mtimes proves there is nothing to refresh.
+        try:
+            pcon = sqlite3.connect(self.db_path)
+            pcon.execute("PRAGMA query_only=ON")
+            dir_mtimes = {}
+            child_dirs = {}
+            for path, mtime in pcon.execute("SELECT path, mtime FROM files WHERE isdir=1"):
+                low = path.lower()
+                dir_mtimes[low] = mtime
+                child_dirs.setdefault(low.rsplit("\\", 1)[0], []).append(path)
+            pcon.close()
+        except sqlite3.Error:
+            return None
+
+        try:
+            root_mtimes = {k.lower(): v for k, v in json.loads(meta.get("root_mtimes") or "{}").items()}
+        except (ValueError, TypeError, AttributeError):
+            root_mtimes = {}
+        roots_low = {os.path.normpath(r).lower() for r in roots}
+
+        stack = [os.path.normpath(r) for r in roots if os.path.isdir(r)]
+        dirty = False
+        while stack and not dirty:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            folder = stack.pop()
+            low = folder.lower()
+            ref = root_mtimes.get(low) if low in roots_low else dir_mtimes.get(low)
+            if ref is None:
+                dirty = True
+                break
+            try:
+                if int(os.stat(folder).st_mtime) != ref:
+                    dirty = True
+                    break
+            except OSError:
+                dirty = True
+                break
+            stack.extend(child_dirs.get(low, ()))
+        child_dirs.clear()
+        dir_mtimes.clear()
+
+        if not dirty:
+            # nothing changed since the last build: keep the index untouched
+            return (old_count, 0, 0, time.time() - started)
+
+        # ---- previous index, grouped by parent folder ----
+        children = {}
+        dir_mtimes = {}
+        try:
+            con = sqlite3.connect(self.db_path)
+            con.execute("PRAGMA query_only=ON")
+            cur = con.execute(
+                "SELECT path, name, lname, ext, size, mtime, isdir, hidden FROM files")
+            for path, name, lname, ext, size, mtime, isdir, hidden in cur:
+                parent = path.rsplit("\\", 1)[0].lower()
+                children.setdefault(parent, []).append(
+                    (path, name, lname, ext, size, mtime, isdir, hidden))
+                if isdir:
+                    dir_mtimes[path.lower()] = mtime
+        except sqlite3.Error:
+            con.close()
+            return None
+        con.close()
+
+        # ---- walk the tree, reusing rows under untouched folders ----
+        tmp_db = self.db_path + ".syncing"
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(tmp_db + suffix)
+            except OSError:
+                pass
+
+        con = sqlite3.connect(tmp_db)
+        con.execute("PRAGMA journal_mode=OFF")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute("PRAGMA temp_store=MEMORY")
+        con.execute(
+            "CREATE TABLE files(path TEXT, name TEXT, lname TEXT, ext TEXT,"
+            " size INTEGER, mtime INTEGER, isdir INTEGER, hidden INTEGER)"
+        )
+
+        buf = []
+        total = 0
+        added = 0
+        removed = 0
+        last_report = 0
+
+        def flush():
+            nonlocal buf
+            if buf:
+                con.executemany("INSERT INTO files VALUES (?,?,?,?,?,?,?,?)", buf)
+                buf = []
+                con.commit()
+
+        def abort():
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+            try:
+                os.remove(tmp_db)
+            except OSError:
+                pass
+
+        stack = [os.path.normpath(r) for r in roots if os.path.isdir(r)]
+        try:
+            while stack:
+                if cancel_event is not None and cancel_event.is_set():
+                    abort()
+                    return None
+                folder = stack.pop()
+                low = folder.lower()
+                try:
+                    folder_mtime = int(os.stat(folder).st_mtime)
+                except OSError:
+                    continue
+                kids = children.get(low)
+                if kids is not None and dir_mtimes.get(low) == folder_mtime:
+                    for row in kids:
+                        buf.append(row)
+                        total += 1
+                        if row[6]:
+                            stack.append(row[0])
+                        if len(buf) >= SCAN_BATCH:
+                            flush()
+                else:
+                    rows = scan_folder(folder, excludes_low)
+                    old_n = len(kids) if kids is not None else 0
+                    if len(rows) > old_n:
+                        added += len(rows) - old_n
+                    elif old_n > len(rows):
+                        removed += old_n - len(rows)
+                    for row in rows:
+                        buf.append(row)
+                        total += 1
+                        if row[6]:
+                            stack.append(row[0])
+                        if len(buf) >= SCAN_BATCH:
+                            flush()
+                if on_progress is not None and total - last_report >= 4000:
+                    last_report = total
+                    on_progress(total, folder, total)
+        except Exception:
+            traceback.print_exc()
+            abort()
+            return None
+
+        flush()
+        children.clear()
+        dir_mtimes.clear()
+
+        # A sudden collapse of the row count means the scan went wrong (drive offline,
+        # permission denied); rebuild from scratch instead of publishing a broken index.
+        if total < old_count * 0.5:
+            abort()
+            return None
+
+        meta_out = {
+            "built_at": str(int(time.time())),
+            "count": str(total),
+            "roots": json.dumps(list(roots), ensure_ascii=False),
+            "root_mtimes": json.dumps(root_mtime_map(roots)),
+            "excludes": json.dumps(excludes_low),
+            "schema": SCHEMA_VERSION,
+            "scan_seconds": "%.1f" % (time.time() - started),
+        }
+        try:
+            con.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+            con.executemany("INSERT INTO meta VALUES (?,?)", list(meta_out.items()))
+            con.commit()
+            con.close()
+        except sqlite3.Error:
+            abort()
+            return None
+
+        try:
+            os.replace(tmp_db, self.db_path)
+        except OSError:
+            abort()
+            return None
+        try:
+            os.remove(self.pkl_path)
+        except OSError:
+            pass
+        return (total, added, removed, time.time() - started)
 
     # ---------------- load ----------------
     def _read_meta(self, con):
@@ -646,6 +914,44 @@ def selftest():
 
     check("finishes within 1 second", el < 1.0, "%.4fs" % el)
 
+    # ---- incremental sync ----
+    sync_root = tempfile.mkdtemp(prefix="qf_sync_")
+    os.makedirs(os.path.join(sync_root, "old", "deep"), exist_ok=True)
+    with open(os.path.join(sync_root, "old", "deep", "a.txt"), "wb") as f:
+        f.write(b"a")
+    with open(os.path.join(sync_root, "keep.txt"), "wb") as f:
+        f.write(b"k")
+
+    sidx = FileIndex(db_path=os.path.join(dbhome, "s.db"), pkl_path=os.path.join(dbhome, "s.pkl.gz"))
+    check("sync: baseline built", sidx.build([sync_root], excludes=[]) == 4)
+
+    time.sleep(1.2)  # folder mtime is stored at second resolution
+    os.makedirs(os.path.join(sync_root, "brand new"), exist_ok=True)
+    with open(os.path.join(sync_root, "brand new", "fresh.pdf"), "wb") as f:
+        f.write(b"p")
+    res = sidx.sync([sync_root], excludes=[])
+    check("sync: returns stats", res is not None and res[0] == 6, res)
+    if res is not None:
+        check("sync: additions reported", res[1] >= 2, res[1])
+        check("sync: nothing reported removed", res[2] == 0, res[2])
+    sidx.load(use_cache=False)
+    check("sync: new folder searchable", "brand new" in sidx.names)
+    check("sync: new file searchable", "fresh.pdf" in sidx.names)
+    check("sync: untouched rows kept", sidx.count == 6, sidx.count)
+
+    res = sidx.sync([sync_root], excludes=[])
+    check("sync: quiet tree reports no change", res is not None and res[1] == 0 and res[2] == 0, res)
+
+    time.sleep(1.2)
+    os.remove(os.path.join(sync_root, "keep.txt"))
+    res = sidx.sync([sync_root], excludes=[])
+    check("sync: deletion detected", res is not None and res[0] == 5, res)
+
+    check("sync: refuses a different scope", sidx.sync([tmp], excludes=[]) is None)
+    check("sync: no index means full rebuild",
+          FileIndex(db_path=os.path.join(dbhome, "none.db"),
+                    pkl_path=os.path.join(dbhome, "none.pkl.gz")).sync([sync_root], excludes=[]) is None)
+
     print("\nResult: %s" % ("all checks passed" if ok else "some checks failed"))
     return 0 if ok else 1
 
@@ -668,6 +974,8 @@ class QuickFindApp:
         self.scan_thread = None
         self.scan_cancel = threading.Event()
         self.scanning = False
+        self.sync_thread = None
+        self.syncing = False
         self.results = []
         self.sort_key = "name"
         self.sort_desc = False
@@ -938,10 +1246,65 @@ class QuickFindApp:
         if n:
             self._update_index_label()
             self._run_search_now()
+            self.root.after(80, self._auto_sync)
         else:
             self.lbl_index.configure(text="Index: not built")
             self._show_empty_hint("No index yet. Click Rebuild index at the top right, or set the index scope first.")
             self.root.after(400, self.open_settings)
+
+    # ---------------- background sync ----------------
+    def _auto_sync(self):
+        """Refresh the index quietly: only folders whose mtime changed are rescanned"""
+        if self.scanning or self.syncing or not self.index.count:
+            return
+        if not self.cfg.get("auto_sync", True):
+            return
+        built_at = self.index.built_at or 0
+        if built_at and (time.time() - built_at) < SYNC_MIN_SECONDS:
+            return
+        roots = self.cfg.get("roots") or self.index.roots
+        if not roots:
+            return
+        excludes = self.cfg.get("excludes") or []
+        self.syncing = True
+        self.lbl_index.configure(text="Index: checking for new files…")
+
+        def work():
+            try:
+                res = self.index.sync(roots, excludes)
+            except Exception:
+                traceback.print_exc()
+                res = None
+            if res is None:
+                self.root.after(0, self._after_sync_skip)
+                return
+            total, added, removed, elapsed = res
+            if added or removed:
+                try:
+                    self.index.load(use_cache=False)
+                    self.index.save_cache()
+                except Exception:
+                    traceback.print_exc()
+            self.root.after(0, lambda: self._after_sync(total, added, removed, elapsed))
+
+        self.sync_thread = threading.Thread(target=work, daemon=True)
+        self.sync_thread.start()
+
+    def _after_sync_skip(self):
+        self.syncing = False
+        self._update_index_label()
+
+    def _after_sync(self, total, added, removed, elapsed):
+        self.syncing = False
+        if self.scanning:
+            return
+        self._update_index_label()
+        if added or removed:
+            self.lbl_index.configure(
+                text="Index: %s items · synced +%s / -%s in %.1fs" % (
+                    "{:,}".format(total), "{:,}".format(added), "{:,}".format(removed), elapsed))
+            self.root.after(9000, self._update_index_label)
+            self._run_search_now()
 
     def _show_empty_hint(self, text):
         self.tree.delete(*self.tree.get_children())
@@ -1374,6 +1737,8 @@ class QuickFindApp:
         opt.pack(fill="x", pady=(4, 6))
         var_hidden = tk.BooleanVar(value=bool(self.cfg.get("include_hidden")))
         self._make_toggle(opt, "Include hidden/system files", var_hidden).pack(side="left")
+        var_sync = tk.BooleanVar(value=bool(self.cfg.get("auto_sync", True)))
+        self._make_toggle(opt, "Sync index on launch", var_sync).pack(side="left", padx=(14, 0))
 
         tk.Label(pad, text="Exclude path keywords (comma separated, any match is skipped)", bg="#ffffff",
                  fg="#6b7280", font=self.small_font).pack(anchor="w", pady=(6, 2))
@@ -1385,6 +1750,7 @@ class QuickFindApp:
         def save_only():
             self.cfg.set("roots", roots)
             self.cfg.set("include_hidden", bool(var_hidden.get()))
+            self.cfg.set("auto_sync", bool(var_sync.get()))
             self.cfg.set("excludes", [x.strip() for x in excl_var.get().split(",") if x.strip()])
             self.cfg.save()
             win.destroy()
@@ -1400,7 +1766,7 @@ class QuickFindApp:
         ttk.Button(btns, text="Save and rebuild index", style="Accent.TButton",
                    command=save_and_scan).pack(side="right")
 
-        # 按内容实际需求再定一次尺寸，避免按钮被挤出窗口
+        # measure again from the real content, so the buttons can never be pushed out of the window
         win.update_idletasks()
         req_w = max(min(win.winfo_reqwidth(), int(sw * 0.5)), 560)
         req_h = max(min(win.winfo_reqheight(), int(sh * 0.86)), 420)
@@ -1439,6 +1805,26 @@ def main():
         idx.save_cache()
         sys.stdout.write("\rIndex built: %s items in %.1f s            \n"
                          % ("{:,}".format(n), time.time() - t0))
+        return
+    if "--sync" in sys.argv:
+        # headless incremental refresh; falls back to a full rebuild when it cannot sync
+        ensure_app_dir()
+        cfg = Config()
+        idx = FileIndex()
+        t0 = time.time()
+        res = idx.sync(cfg.get("roots"), cfg.get("excludes"))
+        if res is None:
+            sys.stdout.write("Cannot sync this index, doing a full rebuild…\n")
+            n = idx.build(cfg.get("roots"), cfg.get("excludes"))
+            idx.load(use_cache=False)
+            idx.save_cache()
+            sys.stdout.write("Index built: %s items in %.1f s\n" % ("{:,}".format(n), time.time() - t0))
+        else:
+            sys.stdout.write("Synced: %s items (+%s / -%s) in %.1f s\n" % (
+                "{:,}".format(res[0]), "{:,}".format(res[1]),
+                "{:,}".format(res[2]), res[3]))
+            idx.load(use_cache=False)
+            idx.save_cache()
         return
     ensure_app_dir()
     try:
